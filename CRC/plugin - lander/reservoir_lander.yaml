@@ -1,0 +1,48 @@
+---
+display_name: Reservoir Lunar Lander
+
+automation_name: reservoir_lander
+
+source: reservoir_lander
+
+description: >
+  Closed-loop Lunar Lander flight autopilot driven by continuous-flow chemical reservoir dynamics.
+  Flight state error commands bipolar acid/base pulses; frozen readout weights decode spectrometer
+  multi-taps into retro-thruster burns to guide the spacecraft to a soft touchdown on the moon.
+
+fields:
+  - key: duration
+    unit: min
+    label: "Minutes per flight cycle (0.50 = 30 seconds)"
+    default: 0.50
+
+  - key: max_cycles
+    unit: cycles
+    label: "Total flight cycles to run"
+    default: 100
+
+  - key: baseline_min
+    unit: min
+    label: "Carrier baseline measurement duration in minutes"
+    default: 2.0
+
+  - key: gravity
+    unit: m/s^2
+    label: "Effective lunar gravity acceleration (0.04 scaled for 30s CSTR integration)"
+    default: 0.04
+
+  - key: max_thrust
+    unit: m/s^2
+    label: "Maximum retro-thrust deceleration command"
+    default: 0.09
+
+  - key: target_v_safe
+    unit: m/s
+    label: "Maximum safe touchdown impact speed in m/s"
+    default: 1.8
+
+  - key: model_path
+    unit: null
+    label: "Path to frozen readout weights JSON file"
+    default: ""
+    type: string

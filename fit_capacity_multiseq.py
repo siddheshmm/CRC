@@ -288,13 +288,18 @@ def evaluate_frozen(seqs, frozen, tasks, uc0, seq_ids):
 
 
 def null_eval(seqs, frozen, tasks, uc0, seq_ids, rng, n_null, min_shift=20):
+    """Rolled-input null with the frozen model. Returns (skills, rs): per draw, the mean over sequences of
+    1-NMSE and of the correlation r. Significance is judged on r: a shuffled target gives r ~ 0 (symmetric),
+    whereas skill under the null is NEGATIVE on average (prediction variance is pure error), which makes
+    any model with a little association look 'significant' even when its skill is below zero."""
     skills = {name: np.full(n_null, np.nan) for name, _, _ in tasks}
+    rs = {name: np.full(n_null, np.nan) for name, _, _ in tasks}
     for d in range(n_null):
         for name, kind, lags in tasks:
             m = frozen.get(name)
             if m is None:
                 continue
-            vals = []
+            vs, vr = [], []
             for sid in seq_ids:
                 st = seqs[sid]["states"]
                 n = seqs[sid]["n_slots"]
@@ -306,11 +311,46 @@ def null_eval(seqs, frozen, tasks, uc0, seq_ids, rng, n_null, min_shift=20):
                 X, y = seg(feats, tg, va_e, n)
                 if len(y) < 5 or np.var(y) == 0:
                     continue
-                p = ridge_predict(m, X)
-                vals.append(metrics(y, p, m["my"])["skill"])
-            if vals:
-                skills[name][d] = np.mean(vals)
-    return skills
+                mm = metrics(y, ridge_predict(m, X), m["my"])
+                vs.append(mm["skill"])
+                vr.append(mm["r"])
+            if vs:
+                skills[name][d] = np.mean(vs)
+                rs[name][d] = np.mean(vr)
+    return skills, rs
+
+
+def calibration_diagnostics(seqs, frozen, tasks, uc0, order, names=("lag1", "lag2", "lag3", "lag4")):
+    """Why can r be fine while skill collapses on one sequence? Per sequence on the TEST segment:
+    slope (target regressed on prediction; 1 = calibrated), bias (mean target - mean prediction, in target SDs),
+    pred_sd_ratio, and how far the feature means sit from the frozen model's training means / the run's own
+    training segment (in feature SDs)."""
+    rows = []
+    for name, kind, lags in tasks:
+        if name not in names or frozen.get(name) is None:
+            continue
+        m = frozen[name]
+        mx, sx = np.asarray(m["mx"]), np.asarray(m["sx"])
+        for sid in order:
+            st, n = seqs[sid]["states"], seqs[sid]["n_slots"]
+            cond, tr_e, va_e = split_bounds(n)
+            feats = st[[f"A_{b}" for b in BANDS]].values
+            tg = task_target(st["symbol"].values, kind, lags, uc0)
+            X, y = seg(feats, tg, va_e, n)
+            Xt, _ = seg(feats, tg, cond, tr_e)
+            if len(y) < 5 or np.var(y) == 0:
+                continue
+            p = ridge_predict(m, X)
+            slope = float(np.cov(y, p)[0, 1] / np.var(p, ddof=1)) if np.var(p) > 0 else float("nan")
+            shift = (X.mean(0) - mx) / sx
+            drift = (X.mean(0) - Xt.mean(0)) / sx
+            rows.append({"task": name, "sequence": sid, "r": float(np.corrcoef(y, p)[0, 1]),
+                         "skill": 1 - float(np.mean((y - p) ** 2) / np.var(y)), "slope": slope,
+                         "bias_in_target_sd": float((np.mean(y) - np.mean(p)) / np.std(y)),
+                         "pred_sd_ratio": float(np.std(p) / np.std(y)),
+                         "feat_shift_vs_frozen_mean": float(shift.mean()), "feat_shift_max_abs": float(np.abs(shift).max()),
+                         "drift_test_vs_own_train": float(drift.mean())})
+    return pd.DataFrame(rows)
 
 
 def bh_adjust(p):
@@ -378,11 +418,13 @@ def main():
 
     print("\nEvaluating frozen model on every sequence's own test segment...")
     per_seq = evaluate_frozen(seqs, frozen, tasks, uc0, order)
+    diag = calibration_diagnostics(seqs, frozen, tasks, uc0, order)
+    diag.to_csv(os.path.join(args.outdir, "calibration_diagnostics.csv"), index=False)
 
-    null = None
+    null, null_r = None, None
     if args.n_null > 0:
         print(f"Rolled-input null ({args.n_null} draws, frozen model, no re-tuning)...")
-        null = null_eval(seqs, frozen, tasks, uc0, order, rng, args.n_null)
+        null, null_r = null_eval(seqs, frozen, tasks, uc0, order, rng, args.n_null)
 
     rows = []
     for name, _, _ in tasks:
@@ -390,16 +432,23 @@ def main():
         skills = [per_seq[name][s]["skill"] for s in order if s in per_seq[name]]
         if not vals:
             continue
+        rr = [per_seq[name][s]["r"] for s in order if s in per_seq[name]]
+        r2 = [per_seq[name][s]["r2"] for s in order if s in per_seq[name]]
         row = {"task": name, "n_sequences": len(vals),
                "cap_mean": np.mean(vals), "cap_sd": np.std(vals, ddof=1) if len(vals) > 1 else np.nan,
                "cap_sem": np.std(vals, ddof=1) / np.sqrt(len(vals)) if len(vals) > 1 else np.nan,
-               "skill_mean": np.mean(skills),
+               "skill_mean": np.mean(skills), "r_mean": np.mean(rr), "r2_mean": np.mean(r2),
+               "r2_sd": np.std(r2, ddof=1) if len(r2) > 1 else np.nan,
                "n_test_total": sum(per_seq[name][s]["n_test"] for s in order if s in per_seq[name])}
         if null is not None:
             nv = null[name][np.isfinite(null[name])]
+            nr = null_r[name][np.isfinite(null_r[name])]
             if len(nv):
                 row["null_skill_p95"] = np.percentile(nv, 95)
-                row["p_perm"] = (1 + np.sum(nv >= row["skill_mean"])) / (1 + len(nv))
+                row["p_perm_skill_DEPRECATED"] = (1 + np.sum(nv >= row["skill_mean"])) / (1 + len(nv))
+            if len(nr):
+                row["null_r_p95"] = np.percentile(nr, 95)
+                row["p_perm"] = (1 + np.sum(nr >= row["r_mean"])) / (1 + len(nr))
         rows.append(row)
     memcurve = pd.DataFrame(rows)
     if null is not None and "p_perm" in memcurve:
@@ -434,9 +483,9 @@ def main():
     print("\n" + "=" * 78)
     print(" PROTOCOL 6D — MULTI-SEQUENCE MEMORY CURVE (frozen model)")
     print("=" * 78)
-    cols = ["task", "n_sequences", "cap_mean", "cap_sem", "n_test_total"]
+    cols = ["task", "n_sequences", "cap_mean", "skill_mean", "r_mean", "r2_mean", "cap_sem", "n_test_total"]
     if "p_BH" in memcurve:
-        cols += ["null_skill_p95", "p_perm", "p_BH"]
+        cols += ["null_r_p95", "p_perm", "p_BH"]
     print(memcurve[cols].to_string(index=False, float_format=lambda x: f"{x:.3f}"))
     if "p_BH" in memcurve:
         sig = memcurve[memcurve["p_BH"] < 0.05]["task"].tolist()
@@ -444,6 +493,22 @@ def main():
     lag_curve = memcurve[memcurve["task"].isin(lag_tasks)]
     print(f"\nSummed capacity, lags 1-{args.max_lag}: {lag_curve['cap_mean'].sum():.3f} "
           f"(pooled over {lag_curve['n_test_total'].iloc[0] if len(lag_curve) else 0} test slots/task)")
+
+    d1 = diag[diag["task"] == "lag1"]
+    if len(d1):
+        print("\nCALIBRATION CHECK (lag1, test segments)  slope~1, bias~0, pred_sd_ratio~r are healthy")
+        print(d1.drop(columns="task").to_string(index=False, float_format=lambda x: f"{x:+.3f}"))
+        med_r, med_sk = d1["r"].median(), d1["skill"].median()
+        for _, rw in d1.iterrows():
+            if rw["feat_shift_max_abs"] > 3.0:
+                flag(f"{rw['sequence']}: one band's mean sits {rw['feat_shift_max_abs']:.1f} feature-SDs from the frozen model's "
+                     f"training mean (other runs: <=~1-2). The level/baseline of this run differs - check its baseline window, "
+                     f"drift, dye residue, vial/probe position.")
+            if rw["r"] >= 0.7 * med_r and rw["skill"] < 0.5 * med_sk:
+                flag(f"{rw['sequence']}: correlation is normal (r={rw['r']:.2f}) but skill collapses ({rw['skill']:.2f}) - "
+                     f"the frozen readout transfers its ranking but not its scale/offset to this run "
+                     f"(feature mean shift vs frozen {rw['feat_shift_vs_frozen_mean']:+.2f} SD, bias {rw['bias_in_target_sd']:+.2f} target SD). "
+                     f"Check this run's baseline window, level/drift and pump settings.")
 
     print("\nFLAGS:")
     for f in FLAGS:
@@ -456,12 +521,13 @@ def main():
     lag_mc = memcurve[memcurve["task"].isin(lag_tasks)].copy()
     lag_mc["lag"] = lag_mc["task"].str.replace("lag", "").astype(int)
     lag_mc = lag_mc.sort_values("lag")
-    ax.errorbar(lag_mc["lag"], lag_mc["cap_mean"], yerr=lag_mc["cap_sem"].fillna(0), fmt="o-",
-               color="#0055d4", capsize=4, lw=2, label=f"pooled over {len(order)} sequences")
-    if "null_skill_p95" in lag_mc:
-        ax.plot(lag_mc["lag"], lag_mc["null_skill_p95"], "r--", label="rolled-input null 95th pct")
+    ax.errorbar(lag_mc["lag"], lag_mc["r2_mean"], yerr=lag_mc["r2_sd"].fillna(0) / np.sqrt(len(order)), fmt="o-",
+               color="#0055d4", capsize=4, lw=2, label=f"r^2 (scale-free), mean over {len(order)} sequences")
+    ax.plot(lag_mc["lag"], lag_mc["cap_mean"], "s--", color="#e67e22", label="capacity = max(0, 1-NMSE) (needs calibrated transfer)")
+    if "null_r_p95" in lag_mc:
+        ax.plot(lag_mc["lag"], lag_mc["null_r_p95"] ** 2, "r:", label="rolled-input null 95th pct of r^2")
     ax.set_xlabel("lag k")
-    ax.set_ylabel("capacity = max(0, 1-NMSE)")
+    ax.set_ylabel("memory capacity")
     ax.grid(alpha=0.3)
     ax.legend(fontsize=8)
     ax.set_title("Fig 1: memory curve, frozen model applied to every sequence's own test segment", fontsize=10)

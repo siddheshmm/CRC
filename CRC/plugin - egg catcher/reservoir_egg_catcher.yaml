@@ -1,0 +1,115 @@
+display_name: Reservoir Egg Catcher
+
+automation_name: reservoir_egg_catcher
+
+source: reservoir_egg_catcher
+
+description: >
+  Egg-catching game with 5-lane chemical encoding (or legacy 3-lane mode).
+  In 5-lane mode, the hen position encodes along a monotonic pH/dye spectrum:
+  [More Acid, Less Acid, Balanced (A0.20/B0.20), Less Base, More Base].
+  The AS7341 spectrometer reads the response and the readout steers the basket.
+
+fields:
+  - key: lanes
+    unit: lanes
+    label: "Number of game lanes"
+    default: 5
+    type: integer
+    options:
+      - 5
+      - 3
+
+  - key: model_path
+    unit: null
+    label: "Fitted reservoir readout JSON model path"
+    default: ""
+    type: string
+
+  - key: max_eggs
+    unit: eggs
+    label: "Eggs per game"
+    default: 10
+
+  - key: steps_per_egg
+    unit: decisions
+    label: "Reservoir decisions before each egg reaches basket"
+    default: 4
+
+  - key: hen_mode
+    unit: null
+    label: "Hen lane behavior"
+    default: random
+    type: string
+    options:
+      - random
+      - fixed
+
+  - key: hen_lane
+    unit: null
+    label: "Hen lane when hen_mode is fixed"
+    default: center
+    type: string
+    options:
+      - far_left
+      - mid_left
+      - center
+      - mid_right
+      - far_right
+      - left
+      - right
+
+  - key: seed
+    unit: null
+    label: "Random seed for reproducible hen/basket positions"
+    default: 53
+
+  - key: baseline_min
+    unit: min
+    label: "Initial unperturbed carrier baseline duration"
+    default: 2.0
+
+  - key: observe_delay_s
+    unit: seconds
+    label: "Minimum delay after each dose before selecting a complete scan"
+    default: 5.0
+
+  - key: inter_dose_s
+    unit: seconds
+    label: "Minimum delay between acid and base doses"
+    default: 30.0
+
+  - key: scan_timeout_s
+    unit: seconds
+    label: "Maximum wait for a complete scan after dosing"
+    default: 60.0
+
+  - key: washout_timeout_s
+    unit: seconds
+    label: "Maximum wait for carrier baseline recovery per game decision"
+    default: 600.0
+
+  - key: baseline_tolerance
+    unit: null
+    label: "Allowed absolute R555/480 difference from baseline"
+    default: 0.005
+
+  - key: recovery_scans
+    unit: scans
+    label: "Consecutive in-band scans required before next decision"
+    default: 3
+
+  - key: pre_dose_scans
+    unit: scans
+    label: "Fresh complete spectra averaged before each reservoir decision"
+    default: 3
+
+  - key: scan_gap_s
+    unit: seconds
+    label: "Gap used to separate complete AS7341 scans"
+    default: 2.0
+
+  - key: poll_s
+    unit: seconds
+    label: "Scan/recovery polling interval"
+    default: 0.5
